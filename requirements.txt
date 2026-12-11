@@ -1,0 +1,6 @@
+python-telegram-bot[job-queue]>=21.0
+fpdf2>=2.7.9
+uharfbuzz>=0.37.0
+tzdata
+aiogram>=3,<4
+aiohttp
