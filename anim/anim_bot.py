@@ -243,6 +243,65 @@ def clean_world(raw):
     return spec
 
 
+# ---------- автоподбор голосов персонажей из каталога giggy.ai ----------
+CURRENT_VOICES = dict(GIGGY_VOICES)
+_CATALOG = {"t": 0.0, "v": []}
+PROFILES = {   # gender, ключевые слова в описании голоса
+    "hero_m": ("m", ("young", "молод", "youth", "energetic", "casual", "friendly")),
+    "hero_f": ("f", ("young", "молод", "soft", "gentle", "bright")),
+    "unknown": ("m", ("deep", "низк", "глубок", "bass", "baritone", "narrator", "dark", "gravel", "хрип", "cinematic")),
+    "unknown_f": ("f", ("calm", "low", "soft", "warm", "mature", "низк")),
+}
+
+def fetch_voices():
+    """Каталог голосов аккаунта giggy.ai (GET /v1/voices), кэш на час."""
+    if _CATALOG["v"] and time.time() - _CATALOG["t"] < 3600: return _CATALOG["v"]
+    import urllib.request
+    req = urllib.request.Request("https://api.giggy.ai/v1/voices", headers={"Authorization": "Bearer " + GIGGY_KEY})
+    data = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    items = data if isinstance(data, list) else next((data[k] for k in ("voices", "items", "data", "results") if isinstance(data.get(k), list)), [])
+    _CATALOG.update(t=time.time(), v=[x for x in items if isinstance(x, dict) and (x.get("voice_id") or x.get("id"))])
+    return _CATALOG["v"]
+
+def _gender(t):
+    f = bool(re.search(r"\bfemale\b|\bwoman\b|\bgirl\b|жен", t)); m = bool(re.search(r"\bmale\b|\bman\b|\bboy\b|муж", t))
+    return "f" if f else "m" if m else None
+
+def _pick(cat, prof, text, skip=()):
+    g, words = PROFILES[prof]; ru_any = any(re.search(r"\bru\b|russian|рус", json.dumps(v, ensure_ascii=False).lower()) for v in cat)
+    best, rnd = [], __import__("random").Random(hash((text, prof)) & 0xffffffff)
+    for v in cat:
+        vid = v.get("voice_id") or v.get("id")
+        if vid in skip: continue
+        t = json.dumps(v, ensure_ascii=False).lower()
+        s = (6 if ru_any and re.search(r"\bru\b|russian|рус", t) else 0) + (2 if "multilingual" in t else 0) + (10 if _gender(t) == g else 0) + sum(2 for w in words if w in t)
+        best.append((s, rnd.random(), vid, v.get("name") or vid))
+    best.sort(reverse=True)
+    return (best[0][2], best[0][3]) if best else (None, None)
+
+def choose_voices(text, spec):
+    """Бот сам выбирает голоса: пол героя — по тексту сценария, «неизвестный» — глубокий; GIGGY_VOICE_* в окружении, если заданы, главнее."""
+    l = text.lower(); ids, names = dict(GIGGY_VOICES), {}
+    she = len(re.findall(r"\bона\b|\bей\b|\bеё\b|девушк|женщин|девочк", l)); he = len(re.findall(r"\bон\b|\bему\b|\bего\b|парень|мужчин|мальчик", l))
+    caller_f = spec.get("scene") == "office" and bool(re.search(r"звонит\s+(мам|сестр|жен|подруг)|\bмама\b", l))
+    try:
+        cat = fetch_voices() if GIGGY_KEY else []
+        if cat:
+            if not (os.getenv("GIGGY_VOICE_HERO") or os.getenv("GIGGY_VOICE_ID")):
+                ids["hero"], names["hero"] = _pick(cat, "hero_f" if she > he else "hero_m", text)
+            if not (os.getenv("GIGGY_VOICE_UNKNOWN") or os.getenv("GIGGY_VOICE_ID")):
+                ids["unknown"], names["unknown"] = _pick(cat, "unknown_f" if caller_f else "unknown", text, skip=(ids.get("hero"),))
+    except Exception as e:
+        log.warning("каталог голосов giggy.ai недоступен (%s) — берём голос из окружения", e)
+    for k in ("hero", "unknown"): ids[k] = ids.get(k) or ids.get("hero") or ids.get("unknown") or ""
+    CURRENT_VOICES.update(ids); spec["voice_names"] = names
+    log.info("голоса: %s", names or ids)
+
+def _vn(spec):
+    n = spec.get("voice_names") or {}
+    return ("\nГолоса: " + " / ".join(str(v) for v in n.values())) if n else ""
+
+
 # ---------- озвучка через giggy.ai ----------
 def resamp(x, f): return np.interp(np.arange(0, len(x) - 1, f), np.arange(len(x)), x).astype(np.float32)
 
@@ -250,7 +309,7 @@ def tts(text, who, style):
     """giggy.ai (официальный SDK) + «акценты» обработкой звука: scared — выше, deep — ниже, whisper — шёпот."""
     try:
         from giggy import Giggy
-        mp3 = Giggy(api_key=GIGGY_KEY).speech.create(text=text, voice_id=GIGGY_VOICES["unknown" if who == "unknown" else "hero"])
+        mp3 = Giggy(api_key=GIGGY_KEY).speech.create(text=text, voice_id=CURRENT_VOICES["unknown" if who == "unknown" else "hero"])
         p = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-ar", str(SR), "-ac", "1", "pipe:1"],
                            input=bytes(mp3), capture_output=True, check=True)
         x = np.frombuffer(p.stdout, np.int16).astype(np.float32) / 32768
@@ -434,6 +493,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await st.edit_text("🧠 Раскадровка и озвучка…")
             scene = pick_scene(text)
             spec = await asyncio.to_thread(make_spec, text, scene)
+            await asyncio.to_thread(choose_voices, text, spec)
             voices = await asyncio.to_thread(add_voices_office if scene == "office" else add_voices, spec)
             with tempfile.TemporaryDirectory() as d:
                 wav, mp4 = Path(d) / "a.wav", Path(d) / "out.mp4"
@@ -442,7 +502,10 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 await render(spec, wav, mp4, prog)
                 await st.edit_text("📤 Отправляю…")
                 with open(mp4, "rb") as f:
-                    await u.message.reply_video(f, width=H if scene == "office" else W, height=W if scene == "office" else H, supports_streaming=True, caption="Готово 🎬")
+                    await u.message.reply_video(f, width=H if scene == "office" else W, height=W if scene == "office" else H, supports_streaming=True, caption="Готово 🎬" + _vn(spec))
+                if mp4.stat().st_size <= 49 * 1024 * 1024:      # ещё и файлом .mp4 — без сжатия Telegram, можно скачать
+                    with open(mp4, "rb") as f2:
+                        await u.message.reply_document(f2, filename="animation.mp4", caption="MP4-файл 📁")
         await st.delete()
     except Exception as e:
         log.exception("ошибка"); await st.edit_text(f"Не получилось: {e}")
