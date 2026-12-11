@@ -8,9 +8,13 @@ import sys, asyncio, io, json, logging, os, re, subprocess, tempfile, time, uuid
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-import numpy as np, imageio_ffmpeg
-from scipy.signal import butter, sosfilt, fftconvolve
-from playwright.async_api import async_playwright
+try:      # тяжёлые библиотеки рендера: если не установились, бот всё равно отвечает и объясняет причину
+    import numpy as np, imageio_ffmpeg
+    from scipy.signal import butter, sosfilt, fftconvolve
+    from playwright.async_api import async_playwright
+    DEPS_ERR = None
+except Exception as _e:
+    DEPS_ERR = repr(_e)
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
@@ -80,7 +84,7 @@ def add_voices(spec):
 
 
 # ---------- 3. звук ----------
-rng = np.random.default_rng(7)
+rng = np.random.default_rng(7) if DEPS_ERR is None else None
 def noise(n): return rng.standard_normal(n).astype(np.float32)
 def flt(x, kind, f):
     f = [f * .7, f * 1.4] if kind == "bandpass" else f
@@ -486,6 +490,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     text = (u.message.text or "").strip()
     if len(text) < 20: return await u.message.reply_text("Нужен сценарий подлиннее (хотя бы 1–2 предложения).")
     if len(text) > 1500: return await u.message.reply_text("Слишком длинно, уложись в 1500 символов.")
+    if DEPS_ERR: return await u.message.reply_text("Не установлены библиотеки для рендера: " + DEPS_ERR + "\nПроверьте requirements.txt и лог установки.")
     WAITING += 1
     st = await u.message.reply_text(f"⏳ В очереди: {WAITING}. Рендер займёт несколько минут.")
     try:
@@ -514,6 +519,8 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
 def build_app(token):
     """Собирает второго бота (анимация). Запускается из основного bot.py, если задана ANIM_BOT_TOKEN."""
     app = Application.builder().token(token).read_timeout(300).write_timeout(300).build()
+    async def ping(u, c): await u.message.reply_text("Бот анимации работает ✅" + (" (но библиотеки рендера не установлены: " + DEPS_ERR + ")" if DEPS_ERR else ""))
+    app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     return app
