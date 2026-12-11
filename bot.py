@@ -18,6 +18,7 @@ import logging
 import os
 import random
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -1323,17 +1324,33 @@ async def post_init(app: Application) -> None:
 
 
 async def run_both(*apps) -> None:
-    """Два бота в одном процессе и одном цикле событий."""
+    """Два бота в одном процессе; если один не стартует, второй продолжает работать."""
+    live = []
     for a in apps:
-        await a.initialize()
-        if getattr(a, "post_init", None): await a.post_init(a)
-    for a in apps: await a.start()
-    for a in apps: await a.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+        try:
+            await a.initialize()
+            if getattr(a, "post_init", None): await a.post_init(a)
+            await a.start()
+            await a.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+            log.info("Запущен бот @%s", (await a.bot.get_me()).username)
+            live.append(a)
+        except Exception:
+            log.exception("Не удалось запустить одного из ботов (токен верный? не запущен ли такой же бот где-то ещё?)")
+    if not live: raise SystemExit("Ни один бот не запустился")
     try:
         await asyncio.Event().wait()
     finally:
-        for a in apps: await a.updater.stop()
-        for a in apps: await a.stop(); await a.shutdown()
+        for a in live:
+            await a.updater.stop(); await a.stop(); await a.shutdown()
+
+
+def diag_app(token: str, err: str) -> Application:
+    """Запасной второй бот: отвечает причиной, почему анимация не запустилась (чтобы было видно прямо в Telegram)."""
+    async def reply(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("Бот анимации не запущен из-за ошибки:\n" + err[:1500])
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", reply)); app.add_handler(MessageHandler(filters.TEXT, reply))
+    return app
 
 
 def main() -> None:
@@ -1372,6 +1389,7 @@ def main() -> None:
             log.info("Бот анимации подключён")
         except Exception:
             log.exception("Бот анимации не запущен (проверьте зависимости) — основной бот работает как раньше")
+            anim_app = diag_app(os.environ["ANIM_BOT_TOKEN"], repr(sys.exc_info()[1]))
     if anim_app is None:
         app.run_polling(allowed_updates=Update.ALL_TYPES)
     else:
