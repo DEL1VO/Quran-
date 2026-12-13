@@ -1317,6 +1317,7 @@ def surprise_service() -> None:
                 f"🎁 Подпишитесь на каналы и создайте свой сюрприз бесплатно!\n"
                 f"Нажмите «Проверить», и на баланс придёт {FREE_BONUS} сомони.",
                 reply_markup=offer_markup())
+        await remember_starter(m.from_user)
 
 
     @dp.callback_query(F.data == "profile")
@@ -1559,6 +1560,83 @@ def surprise_service() -> None:
             new.setdefault("sources", []).append(src_)
             await save(new)
         await m.answer(f"✅ Добавлено: {html.escape(src_['title'])}", reply_markup=admin_markup())
+
+
+    # ---------- список пользователей (/user) ----------
+    USERS_PER_PAGE = 15
+
+
+    async def remember_starter(u):
+        """Записываем каждого, кто нажал /start (один раз)."""
+        try:
+            async with lock:
+                if str(u.id) in db.get("starters", {}):
+                    return
+                new = copy.deepcopy(db)
+                new.setdefault("starters", {})[str(u.id)] = {
+                    "name": u.full_name, "username": u.username or "", "ts": time.time()}
+                await save(new)
+        except Exception:
+            logging.exception("не удалось записать пользователя")
+
+
+    def all_users():
+        """Нажавшие /start + те, кто был раньше (по балансу и ссылкам). Новые сверху."""
+        ids = dict(db.get("starters", {}))
+        for k in db["users"]:
+            ids.setdefault(k, {})
+        for l in db["links"].values():
+            ids.setdefault(str(l["user"]), {})
+        return sorted(ids.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)
+
+
+    def users_view(page):
+        rows = all_users()
+        pages = max(1, -(-len(rows) // USERS_PER_PAGE))
+        page = min(max(page, 0), pages - 1)
+        lines = [f"👥 Пользователей: {len(rows)}  (стр. {page + 1}/{pages})\n"]
+        for n, (uid, v) in enumerate(rows[page * USERS_PER_PAGE:(page + 1) * USERS_PER_PAGE],
+                                     page * USERS_PER_PAGE + 1):
+            name = v.get("name") or "—"
+            un = f" @{v['username']}" if v.get("username") else ""
+            when = (" · " + dt.datetime.fromtimestamp(v["ts"], ZoneInfo("Asia/Dushanbe")).strftime("%d.%m.%Y")
+                    ) if v.get("ts") else ""
+            lines.append(f"{n}. {name}{un}\n    ID {uid} · {db['users'].get(uid, 0)} сомони{when}")
+        nav = []
+        if page > 0:
+            nav.append(Btn(text="◀️", callback_data=f"usr:{page - 1}"))
+        if page < pages - 1:
+            nav.append(Btn(text="▶️", callback_data=f"usr:{page + 1}"))
+        return "\n".join(lines), Kb(inline_keyboard=[nav] if nav else [])
+
+
+    async def publish_user_count():
+        """Раз в час пишем число пользователей в описание бота (его видят все)."""
+        last = None
+        while True:
+            try:
+                n = len(all_users())
+                if n != last:
+                    await bot.set_my_short_description(short_description=f"👥 Нас уже {n} пользователей • SYRPRIZ.SITE")
+                    await bot.set_my_description(
+                        description=f"💖 Создайте романтичный сюрприз для любимого человека.\n\n👥 Пользователей: {n}")
+                    last = n
+            except Exception:
+                logging.exception("не удалось обновить описание бота")
+            await asyncio.sleep(3600)
+
+
+    @dp.message(Command("user"), F.from_user.id == ADMIN)
+    async def cmd_users(m: Message):
+        text, kb = users_view(0)
+        await m.answer(text, reply_markup=kb)
+
+
+    @dp.callback_query(F.data.startswith("usr:"), F.from_user.id == ADMIN)
+    async def users_page(c: CallbackQuery):
+        text, kb = users_view(int(c.data[4:]))
+        await c.message.edit_text(text, reply_markup=kb)
+        await c.answer()
 
 
     # ---------- промокоды ----------
@@ -2050,6 +2128,7 @@ def surprise_service() -> None:
             logging.exception("не удалось поставить кнопку мини-аппа")
         _SURPRISE.update(loop=asyncio.get_running_loop(), create=create, file=send_file, view=view,
                          answer=answer, ticket=ticket, profile=api_profile, delete=api_delete)
+        asyncio.create_task(publish_user_count())
         await dp.start_polling(bot, handle_signals=False)
 
 
