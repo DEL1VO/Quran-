@@ -1237,7 +1237,8 @@ def surprise_service() -> None:
     from aiogram import Bot, Dispatcher, F
     from aiogram.filters import Command, CommandStart
     from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
-                               InlineKeyboardMarkup as Kb, MenuButtonWebApp, Message, WebAppInfo)
+                               InlineKeyboardMarkup as Kb, KeyboardButton, MenuButtonWebApp,
+                               Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, WebAppInfo)
 
     TOKEN = os.environ["SURPRISE_BOT_TOKEN"]
     ADMIN = int(os.environ["ADMIN_ID"])
@@ -1318,6 +1319,12 @@ def surprise_service() -> None:
                 f"Нажмите «Проверить», и на баланс придёт {FREE_BONUS} сомони.",
                 reply_markup=offer_markup())
         await remember_starter(m.from_user)
+        if not db.get("starters", {}).get(str(m.from_user.id), {}).get("phone"):
+            await m.answer(
+                "📱 Нажмите кнопку ниже, чтобы поделиться номером телефона (по желанию).",
+                reply_markup=ReplyKeyboardMarkup(
+                    keyboard=[[KeyboardButton(text="📱 Поделиться номером", request_contact=True)]],
+                    resize_keyboard=True, one_time_keyboard=True))
 
 
     @dp.callback_query(F.data == "profile")
@@ -1597,11 +1604,12 @@ def surprise_service() -> None:
         lines = [f"👥 Пользователей: {len(rows)}  (стр. {page + 1}/{pages})\n"]
         for n, (uid, v) in enumerate(rows[page * USERS_PER_PAGE:(page + 1) * USERS_PER_PAGE],
                                      page * USERS_PER_PAGE + 1):
-            name = v.get("name") or "—"
-            un = f" @{v['username']}" if v.get("username") else ""
+            name = html.escape(v.get("name") or "—")
+            un = f" @{html.escape(v['username'])}" if v.get("username") else ""
             when = (" · " + dt.datetime.fromtimestamp(v["ts"], ZoneInfo("Asia/Dushanbe")).strftime("%d.%m.%Y")
                     ) if v.get("ts") else ""
-            lines.append(f"{n}. {name}{un}\n    ID {uid} · {db['users'].get(uid, 0)} сомони{when}")
+            phone = v.get("phone") or "—"
+            lines.append(f"{n}. {name}{un}\n    ID <a href='tg://user?id={uid}'>{uid}</a> · 📱 {html.escape(phone)} · {db['users'].get(uid, 0)} сомони{when}")
         nav = []
         if page > 0:
             nav.append(Btn(text="◀️", callback_data=f"usr:{page - 1}"))
@@ -1629,13 +1637,35 @@ def surprise_service() -> None:
     @dp.message(Command("user"), F.from_user.id == ADMIN)
     async def cmd_users(m: Message):
         text, kb = users_view(0)
-        await m.answer(text, reply_markup=kb)
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+    @dp.message(F.contact)
+    async def got_contact(m: Message):
+        """Пользователь поделился номером кнопкой. Чужие контакты не принимаем."""
+        c = m.contact
+        if c.user_id != m.from_user.id:
+            return await m.answer("Нажмите кнопку «📱 Поделиться номером», чтобы отправить свой номер.")
+        phone = c.phone_number if c.phone_number.startswith("+") else "+" + c.phone_number
+        try:
+            async with lock:
+                new = copy.deepcopy(db)
+                u = m.from_user
+                e = new.setdefault("starters", {}).setdefault(str(u.id), {
+                    "name": u.full_name, "username": u.username or "", "ts": time.time()})
+                e["phone"] = phone
+                await save(new)
+        except Exception:
+            logging.exception("не удалось сохранить номер")
+            return await m.answer("Не получилось сохранить номер, попробуйте позже.")
+        await m.answer("✅ Спасибо!", reply_markup=ReplyKeyboardRemove())
+        await m.answer("Главное меню:", reply_markup=menu())
 
 
     @dp.callback_query(F.data.startswith("usr:"), F.from_user.id == ADMIN)
     async def users_page(c: CallbackQuery):
         text, kb = users_view(int(c.data[4:]))
-        await c.message.edit_text(text, reply_markup=kb)
+        await c.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         await c.answer()
 
 
