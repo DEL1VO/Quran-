@@ -1237,7 +1237,7 @@ def surprise_service() -> None:
     from aiogram import Bot, Dispatcher, F
     from aiogram.filters import Command, CommandStart
     from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
-                               InlineKeyboardMarkup as Kb, Message, WebAppInfo)
+                               InlineKeyboardMarkup as Kb, MenuButtonWebApp, Message, WebAppInfo)
 
     TOKEN = os.environ["SURPRISE_BOT_TOKEN"]
     ADMIN = int(os.environ["ADMIN_ID"])
@@ -1246,6 +1246,7 @@ def surprise_service() -> None:
     REPO = os.environ["GH_REPO"]
     GH_TOKEN = os.environ["GH_TOKEN"]
     FREE_TEXT = os.getenv("FREE_TEXT", "🆓 Для получения бесплатного доступа напишите администратору.")
+    MENU_BUTTON_TEXT = "SURPRIZ"  # надпись на кнопке слева от поля ввода
     SURPRISE_PRICE = 10  # сомони за один сюрприз
     FREE_BONUS = 10      # сомони за подписку на каналы (один раз на пользователя)
     RENEW_PRICE = 10     # сомони за возобновление истёкшей ссылки
@@ -1298,7 +1299,8 @@ def surprise_service() -> None:
             [Btn(text="🎁 Создать сюрприз", web_app=WebAppInfo(url=WEBAPP))],
             [Btn(text="👤 Мой профиль", callback_data="profile")],
             [Btn(text="💳 Пополнить баланс", callback_data="pay")],
-            [Btn(text="🆓 Получить бесплатный доступ", callback_data="free")]])
+            [Btn(text="🆓 Получить бесплатный доступ", callback_data="free")],
+            [Btn(text="🎟 У меня есть промокод", callback_data="promo")]])
 
 
     def balance(uid):
@@ -1307,6 +1309,7 @@ def surprise_service() -> None:
 
     @dp.message(CommandStart())
     async def start(m: Message):
+        promo_wait.pop(m.from_user.id, None)
         await m.answer("Привет! 💖 Создайте романтичный сюрприз.", reply_markup=menu())
         # тем, кто ещё не получил бонус, сразу показываем задания
         if m.from_user.id not in db.get("free_done", []) and sources():
@@ -1444,6 +1447,7 @@ def surprise_service() -> None:
                  Btn(text="➕ Добавить бота", callback_data="adm:bot")]]
         for s in sources():
             rows.append([Btn(text=f"🗑 {s['title']}", callback_data=f"adm:del:{s['id']}")])
+        rows.append([Btn(text="🎟 Промокоды", callback_data="adm:promos")])
         rows.append([Btn(text=f"🧹 Удалить истёкшие ссылки ({len(expired_ids())})", callback_data="adm:purge")])
         return Kb(inline_keyboard=rows)
 
@@ -1496,6 +1500,21 @@ def surprise_service() -> None:
                     logging.exception("не удалось удалить файл ссылки")
             await c.message.edit_text(f"🧹 Удалено ссылок: {len(ids)}"
                                       + (f" (файлов не удалось убрать: {failed})" if failed else ""))
+        elif act == "promos":
+            await c.message.edit_text(promo_text(), reply_markup=promo_admin_markup())
+        elif act == "home":
+            await c.message.edit_text(ADMIN_TEXT, reply_markup=admin_markup())
+        elif act == "pr:new":
+            admin_wait[c.from_user.id] = "pcode"
+            promo_draft.pop(c.from_user.id, None)
+            await c.message.answer("Придумайте промокод: 3–24 символа, латинские буквы, цифры, _ или -.\n"
+                                   "Например: LOVE10")
+        elif act.startswith("pr:del:"):
+            async with lock:
+                new = copy.deepcopy(db)
+                new.get("promos", {}).pop(act[7:], None)
+                await save(new)
+            await c.message.edit_text(promo_text(), reply_markup=promo_admin_markup())
         elif act == "no":
             await c.message.delete()
         await c.answer()
@@ -1504,7 +1523,11 @@ def surprise_service() -> None:
     @dp.message(F.text, ~F.text.startswith("/"), F.from_user.id == ADMIN)
     async def admin_input(m: Message):
         mode = admin_wait.get(m.from_user.id)
+        if mode in ("pcode", "pamount", "pdays"):
+            return await promo_admin_step(m, mode)
         if not mode:
+            if m.from_user.id in promo_wait:
+                await redeem(m)
             return
         parts = m.text.split()
         found = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,})", parts[0] if parts else "")
@@ -1538,6 +1561,123 @@ def surprise_service() -> None:
         await m.answer(f"✅ Добавлено: {html.escape(src_['title'])}", reply_markup=admin_markup())
 
 
+    # ---------- промокоды ----------
+    PROMO_TTL = 600   # сколько секунд бот ждёт промокод после нажатия кнопки
+    promo_wait = {}   # uid -> время нажатия «У меня есть промокод»
+    promo_draft = {}  # ADMIN -> {"code": ..., "amount": ...} пока создаётся промокод
+    TZ = ZoneInfo("Asia/Dushanbe")
+
+
+    def promo_until(p):
+        if not p["expires"]:
+            return "без срока"
+        return "до " + dt.datetime.fromtimestamp(p["expires"], TZ).strftime("%d.%m.%Y %H:%M")
+
+
+    def promo_text():
+        ps = db.get("promos", {})
+        if not ps:
+            return "🎟 Промокодов пока нет."
+        now = time.time()
+        lines = []
+        for code, p in ps.items():
+            dead = p["expires"] and p["expires"] <= now
+            lines.append(f"{'⌛' if dead else '✅'} {code} — {p['amount']} сомони, {promo_until(p)}"
+                         f"{' (истёк)' if dead else ''}, активаций: {len(p.get('used', []))}")
+        return "🎟 Промокоды:\n" + "\n".join(lines)
+
+
+    def promo_admin_markup():
+        rows = [[Btn(text="➕ Создать промокод", callback_data="adm:pr:new")]]
+        for code in db.get("promos", {}):
+            rows.append([Btn(text=f"🗑 {code}", callback_data=f"adm:pr:del:{code}")])
+        rows.append([Btn(text="◀️ В админ-панель", callback_data="adm:home")])
+        return Kb(inline_keyboard=rows)
+
+
+    async def promo_admin_step(m, mode):
+        """Админ создаёт промокод: код → сумма → срок в днях."""
+        uid, text = m.from_user.id, m.text.strip()
+        if mode == "pcode":
+            code = text.upper()
+            if not re.fullmatch(r"[A-Z0-9_\-]{3,24}", code):
+                return await m.answer("Промокод: 3–24 символа, латинские буквы, цифры, _ или -. Отправьте ещё раз.")
+            if code in db.get("promos", {}):
+                return await m.answer("Такой промокод уже есть. Придумайте другой.")
+            promo_draft[uid] = {"code": code}
+            admin_wait[uid] = "pamount"
+            return await m.answer(f"Промокод: {code}\nСколько сомони начислять? Отправьте число, например 10.")
+        if mode == "pamount":
+            if not re.fullmatch(r"\d{1,6}", text) or int(text) <= 0:
+                return await m.answer("Отправьте целое число больше 0, например 10.")
+            if uid not in promo_draft:
+                admin_wait.pop(uid, None)
+                return await m.answer("Начните заново: /admin")
+            promo_draft[uid]["amount"] = int(text)
+            admin_wait[uid] = "pdays"
+            return await m.answer("На сколько дней промокод действует?\nОтправьте число дней (0 — без срока).")
+        if not re.fullmatch(r"\d{1,4}", text):
+            return await m.answer("Отправьте число дней, например 7 (0 — без срока).")
+        d = promo_draft.pop(uid, None)
+        admin_wait.pop(uid, None)
+        if not d or "amount" not in d:
+            return await m.answer("Начните заново: /admin")
+        days = int(text)
+        async with lock:
+            if d["code"] in db.get("promos", {}):
+                return await m.answer("Такой промокод уже есть.")
+            new = copy.deepcopy(db)
+            new.setdefault("promos", {})[d["code"]] = {
+                "amount": d["amount"], "created": time.time(), "used": [],
+                "expires": time.time() + days * 86400 if days else 0}
+            await save(new)
+        await m.answer(f"✅ Промокод создан: {d['code']}\nСумма: {d['amount']} сомони\n"
+                       f"Действует: {promo_until(db['promos'][d['code']])}", reply_markup=promo_admin_markup())
+
+
+    @dp.callback_query(F.data == "promo")
+    async def promo_ask(c: CallbackQuery):
+        promo_wait[c.from_user.id] = time.time()
+        await drop(c.message)
+        await c.message.answer("🎟 Отправьте промокод.",
+                               reply_markup=Kb(inline_keyboard=[[Btn(text="◀️ Отмена", callback_data="back")]]))
+        await c.answer()
+
+
+    async def redeem(m):
+        uid = m.from_user.id
+        started = promo_wait.get(uid)
+        if not started or time.time() - started > PROMO_TTL:
+            promo_wait.pop(uid, None)
+            return
+        code = (m.text or "").strip().upper()
+        async with lock:
+            p = db.get("promos", {}).get(code)
+            if not p:
+                return await m.answer("❌ Такого промокода нет. Проверьте и отправьте ещё раз.",
+                                      reply_markup=Kb(inline_keyboard=[[Btn(text="◀️ Отмена", callback_data="back")]]))
+            if p["expires"] and p["expires"] <= time.time():
+                promo_wait.pop(uid, None)
+                return await m.answer("⌛ Срок действия этого промокода истёк.", reply_markup=menu())
+            if uid in p.get("used", []):
+                promo_wait.pop(uid, None)
+                return await m.answer("Вы уже использовали этот промокод.", reply_markup=menu())
+            amount = p["amount"]
+            new = copy.deepcopy(db)
+            new["users"][str(uid)] = balance(uid) + amount
+            new["promos"][code].setdefault("used", []).append(uid)
+            await save(new)
+        promo_wait.pop(uid, None)
+        await m.answer(f"🎉 Промокод активирован! Начислено {amount} сомони.\nБаланс: {balance(uid)} сомони.",
+                       reply_markup=menu())
+
+
+    @dp.message(F.text, ~F.text.startswith("/"))
+    async def user_text(m: Message):
+        if m.from_user.id in promo_wait:
+            await redeem(m)
+
+
     def tariffs_markup():
         rows = [[Btn(text=name, callback_data=f"tar:{n}")] for n, name in TARIFFS.items()]
         rows.append([Btn(text="◀️ Назад", callback_data="back")])
@@ -1555,6 +1695,7 @@ def surprise_service() -> None:
     @dp.callback_query(F.data == "back")
     async def back(c: CallbackQuery):
         selected.pop(c.from_user.id, None)
+        promo_wait.pop(c.from_user.id, None)
         await drop(c.message)
         await c.message.answer("Привет! 💖 Создайте романтичный сюрприз.", reply_markup=menu())
         await c.answer()
@@ -1902,6 +2043,11 @@ def surprise_service() -> None:
         raw = await gh("GET", "db.json", raw=True)
         if raw:
             db = json.loads(raw)
+        try:  # вместо синей кнопки «Меню» — кнопка, открывающая мини-апп
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                text=MENU_BUTTON_TEXT, web_app=WebAppInfo(url=WEBAPP)))
+        except Exception:
+            logging.exception("не удалось поставить кнопку мини-аппа")
         _SURPRISE.update(loop=asyncio.get_running_loop(), create=create, file=send_file, view=view,
                          answer=answer, ticket=ticket, profile=api_profile, delete=api_delete)
         await dp.start_polling(bot, handle_signals=False)
