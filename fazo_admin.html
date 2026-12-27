@@ -1,0 +1,35 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Фазо — админ</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f5e6d6;color:#35150a;font:16px sans-serif}
+section{background:#fbf1e2;border-radius:16px;padding:14px;margin-bottom:14px}h3{margin:0}
+input,select,textarea,button{width:100%;font:inherit;padding:11px;margin-top:8px;border:1px solid #d9b77c;border-radius:10px;background:#fff;color:#35150a}
+button{background:#f2b81c;border:0;font-weight:700}button[hidden]{display:none}.row{display:flex;gap:8px;align-items:center;margin-top:8px}.row span{flex:1}.row button{width:auto;margin:0;padding:9px 12px}
+#msg{position:sticky;top:0;background:#35150a;color:#fff;padding:10px;border-radius:10px}#msg:empty{display:none}</style></head><body>
+<p id="msg" role="status"></p>
+<section><h3>Новое блюдо</h3><select id="cat" aria-label="Категория"></select><input id="name" placeholder="Название"><textarea id="desc" rows="3" placeholder="Характеристика"></textarea>
+<input id="price" type="number" placeholder="Цена порции, ₽"><input id="half" type="number" placeholder="Цена пол порции, ₽ (если есть)"><input id="photo" type="file" accept="image/*" aria-label="Фото блюда"><button id="add">Добавить блюдо</button><button id="site" hidden>🌐 Посмотреть на сайте</button></section>
+<section><h3>Новый каталог</h3><input id="cname" placeholder="Название"><button id="addc">Создать</button></section>
+<section><h3>Фото каталога</h3><select id="ccat" aria-label="Каталог"></select><input id="cphoto" type="file" accept="image/*" aria-label="Фото каталога"><button id="setcp">Сохранить фото каталога</button></section>
+<section><h3>Столы</h3><input id="hall" placeholder="Зал, например Зал 1"><input id="num" type="number" placeholder="Номер стола"><button id="addt">Создать стол</button><div id="tables"></div></section>
+<section><h3>Блюда</h3><div id="dishes"></div></section>
+<script>
+const $=id=>document.getElementById(id),tg=Telegram.WebApp;tg.ready();tg.expand();
+let siteUrl='';
+async function call(act,extra={}){$('msg').textContent='Подождите…';try{const r=await fetch('/fazo/api/admin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auth:tg.initData,act,...extra})}),d=await r.json();if(!r.ok)throw Error(d.error);draw(d);$('msg').textContent=act=='get'?'':act=='qr'?'QR отправлен в чат с ботом':act=='add'?'Блюдо добавлено':'Готово';return true}catch(e){$('msg').textContent='Ошибка: '+e.message}}
+function row(text,btns){const r=document.createElement('div'),s=document.createElement('span');r.className='row';s.textContent=text;r.append(s,...btns.map(([t,f])=>{const b=document.createElement('button');b.textContent=t;b.onclick=()=>f(b);return b}));return r}
+const del=(act,id)=>['✕',b=>b.textContent=='Удалить?'?call(act,{id}):b.textContent='Удалить?'];
+// уменьшаем фото до 900 px и переводим в JPEG
+async function shrink(f){const bm=await createImageBitmap(f),k=Math.min(1,900/bm.width),c=document.createElement('canvas');c.width=bm.width*k;c.height=bm.height*k;c.getContext('2d').drawImage(bm,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.85)}
+function draw(d){siteUrl=d.url||siteUrl;
+const builtIn=['Основные блюда','Шашлыки','Супы','Салаты','Выпечка'].map((n,i)=>new Option(n,i)),custom=d.cats.map(c=>new Option(c.name,c.id));
+const v=$('cat').value;$('cat').replaceChildren(...builtIn,...custom);if(v)$('cat').value=v;
+const cv=$('ccat').value;$('ccat').replaceChildren(...builtIn.map(o=>new Option(o.text,o.value)),...custom.map(o=>new Option(o.text,o.value)));if(cv)$('ccat').value=cv;
+$('tables').replaceChildren(...d.tables.map(t=>row(t.hall+', стол '+t.num,[['QR',()=>call('qr',{id:t.id})],del('deltable',t.id)])));
+$('dishes').replaceChildren(...d.dishes.map(x=>row(x.name+' — '+x.price+' ₽'+(x.half?' / '+x.half+' ₽':''),[['Цена',()=>{const s=row('',[]),p=document.createElement('input'),h=document.createElement('input'),ok=document.createElement('button');p.type=h.type='number';p.value=x.price;h.value=x.half||0;p.title='Порция';h.title='Пол порции';ok.textContent='OK';ok.onclick=()=>call('price',{id:x.id,price:p.value,half:h.value});s.append(p,h,ok);event.target.parentNode.after(s)}],del('del',x.id)])))}
+$('addc').onclick=async()=>{if(await call('newcat',{name:$('cname').value}))$('cname').value=''};
+$('addt').onclick=async()=>{if(!(+$('num').value>0))return $('msg').textContent='Введите номер стола';if(await call('newtable',{name:$('hall').value,num:$('num').value}))$('num').value=''};
+$('setcp').onclick=async()=>{const f=$('cphoto').files[0];if(!$('ccat').value)return $('msg').textContent='Выберите каталог';if(!f)return $('msg').textContent='Выберите фото';$('setcp').disabled=true;try{const p=await shrink(f);if(await call('catphoto',{id:$('ccat').value,photo:p}))$('cphoto').value=''}catch(e){$('msg').textContent='Фото не открылось'}$('setcp').disabled=false};
+$('site').onclick=()=>siteUrl&&tg.openLink(siteUrl);
+$('add').onclick=async()=>{const f=$('photo').files[0];if(!f)return $('msg').textContent='Выберите фото';$('add').disabled=true;try{const p=await shrink(f);if(await call('add',{cat:$('cat').value,name:$('name').value,desc:$('desc').value,price:$('price').value,half:$('half').value,photo:p})){['name','desc','price','half','photo'].forEach(i=>$(i).value='');$('site').hidden=false}}catch(e){$('msg').textContent='Фото не открылось'}$('add').disabled=false};
+call('get');
+</script></body></html>
