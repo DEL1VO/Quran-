@@ -4,3 +4,5 @@ uharfbuzz>=0.37.0
 tzdata
 aiogram>=3,<4
 aiohttp
+qrcode
+pillow
