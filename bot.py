@@ -2407,7 +2407,9 @@ def fazo_service() -> None:
         lines, items, total, unknown = [], [], 0, []
         for key, q in (o.get("i") or {}).items():
             half = key.endswith("-h")
-            d = dishes.get(key[:-2] if half else key)
+            base = key[:-2] if half else key
+            # клиент шлёт "<категория>-<id>" (например 2-x1798...), в меню id без префикса категории
+            d = dishes.get(base) or dishes.get(base.split("-", 1)[-1])
             price = d and (d.get("half") if half else d["price"])
             if price and type(q) is int and 0 < q <= 50:
                 total += price * q
